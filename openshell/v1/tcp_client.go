@@ -5,6 +5,7 @@ package v1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -238,13 +239,12 @@ func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 	done := make(chan struct{})
 	defer close(done)
 	uploadDone := make(chan struct{})
-	reply := &tcpReplyWriter{writer: local}
+	reply := &tcpReplyWriter{conn: local, idleTimeout: tl.cfg.halfCloseIdleTimeout}
 	// Local reads and writes do not observe context cancellation. Close both
 	// sides explicitly on cancellation or after an idle half-close drain.
 	go func() {
 		var timer *time.Timer
 		var timerCh <-chan time.Time
-		var drainStart time.Time
 		uploadFinished := (<-chan struct{})(uploadDone)
 		defer func() {
 			if timer != nil {
@@ -261,16 +261,21 @@ func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 			case <-uploadFinished:
 				uploadFinished = nil
 				if tl.cfg.halfCloseIdleTimeout > 0 {
-					drainStart = time.Now()
+					if err := reply.startDrain(); err != nil {
+						closeBoth()
+						return
+					}
 					timer = time.NewTimer(tl.cfg.halfCloseIdleTimeout)
 					timerCh = timer.C
 				}
 			case <-timerCh:
-				lastActivity := reply.lastActivity()
-				if lastActivity.Before(drainStart) {
-					lastActivity = drainStart
+				remaining, writing := reply.idleState()
+				if writing {
+					// The write deadline exposes partial progress. Let Write
+					// decide whether to retry instead of racing its return.
+					timer.Reset(tl.cfg.halfCloseIdleTimeout)
+					continue
 				}
-				remaining := tl.cfg.halfCloseIdleTimeout - time.Since(lastActivity)
 				if remaining > 0 {
 					timer.Reset(remaining)
 					continue
@@ -301,28 +306,74 @@ func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 	<-uploadDone
 }
 
-// tcpReplyWriter records reply progress without allocating a timer per write.
-// The bridge's watcher checks this timestamp only when its idle timer fires.
+// tcpReplyWriter uses socket deadlines to expose progress inside a blocked
+// write. After local EOF, partial timeout writes renew the idle interval and
+// retry only the unwritten suffix. A zero-progress timeout ends the bridge.
 type tcpReplyWriter struct {
-	writer    io.Writer
-	mu        sync.Mutex
-	lastWrite time.Time
+	conn        net.Conn
+	idleTimeout time.Duration
+	mu          sync.Mutex
+	draining    bool
+	writing     bool
+	lastWrite   time.Time
 }
 
 func (w *tcpReplyWriter) Write(p []byte) (int, error) {
-	n, err := w.writer.Write(p)
-	if n > 0 {
+	w.mu.Lock()
+	w.writing = true
+	w.mu.Unlock()
+	defer func() {
 		w.mu.Lock()
-		w.lastWrite = time.Now()
+		w.writing = false
 		w.mu.Unlock()
+	}()
+
+	total := 0
+	for len(p) > 0 {
+		w.mu.Lock()
+		var err error
+		if w.draining {
+			err = w.conn.SetWriteDeadline(w.lastWrite.Add(w.idleTimeout))
+		}
+		w.mu.Unlock()
+		if err != nil {
+			return total, err
+		}
+
+		n, err := w.conn.Write(p)
+		total += n
+		p = p[n:]
+		w.mu.Lock()
+		if n > 0 {
+			w.lastWrite = time.Now()
+		}
+		draining := w.draining
+		w.mu.Unlock()
+		if err != nil {
+			var netErr net.Error
+			if !draining || n == 0 || !errors.As(err, &netErr) || !netErr.Timeout() {
+				return total, err
+			}
+		} else if n == 0 {
+			return total, io.ErrShortWrite
+		}
 	}
-	return n, err
+	return total, nil
 }
 
-func (w *tcpReplyWriter) lastActivity() time.Time {
+func (w *tcpReplyWriter) startDrain() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.lastWrite
+	w.draining = true
+	w.lastWrite = time.Now()
+	// This also bounds a write that was already pending when upload ended.
+	return w.conn.SetWriteDeadline(w.lastWrite.Add(w.idleTimeout))
+}
+
+func (w *tcpReplyWriter) idleState() (remaining time.Duration, writing bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.idleTimeout - time.Since(w.lastWrite), w.writing
 }
 
 // halfClose shuts down the write side and leaves reads open. Writers that

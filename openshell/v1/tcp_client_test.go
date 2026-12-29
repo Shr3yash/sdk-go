@@ -1541,9 +1541,16 @@ func (s *completedReplyServer) ForwardTcp(stream grpc.BidiStreamingServer[pb.Tcp
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
-	return stream.Send(&pb.TcpForwardFrame{
-		Payload: &pb.TcpForwardFrame_Data{Data: s.response},
-	})
+	for remaining := s.response; len(remaining) > 0; {
+		n := min(len(remaining), 64*1024)
+		if err := stream.Send(&pb.TcpForwardFrame{
+			Payload: &pb.TcpForwardFrame_Data{Data: remaining[:n]},
+		}); err != nil {
+			return err
+		}
+		remaining = remaining[n:]
+	}
+	return nil
 }
 
 func TestTCPListen_ServerCompletionTearsDown(t *testing.T) {
@@ -1753,6 +1760,139 @@ func TestTCPListen_HalfCloseIdleTimeoutStartsAtEOF(t *testing.T) {
 		assert.Equal(t, codes.Canceled, status.Code(err))
 	case <-time.After(2 * time.Second):
 		t.Fatal("local EOF did not start the idle drain limit")
+	}
+}
+
+type observedWriteConn struct {
+	net.Conn
+	partialTimeouts atomic.Int32
+	zeroTimeouts    atomic.Int32
+}
+
+func (c *observedWriteConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		if n > 0 {
+			c.partialTimeouts.Add(1)
+		} else {
+			c.zeroTimeouts.Add(1)
+		}
+	}
+	return n, err
+}
+
+func setupReplyDrainBridge(t *testing.T, response []byte, idle time.Duration) (*net.TCPConn, *observedWriteConn, <-chan struct{}) {
+	t.Helper()
+	tcp, cleanup := setupTCPTest(t, &completedReplyServer{response: response})
+	t.Cleanup(cleanup)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	tunnel, err := tcp.Forward(ctx, "default", "my-sandbox", 8080)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tunnel.Close() })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	client := conn.(*net.TCPConn)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.SetReadBuffer(4096))
+	accepted, err := ln.Accept()
+	require.NoError(t, err)
+	local := accepted.(*net.TCPConn)
+	require.NoError(t, local.SetWriteBuffer(4096))
+	observed := &observedWriteConn{Conn: local}
+	done := make(chan struct{})
+	go func() {
+		(&tunnelListener{ctx: ctx, cfg: listenConfig{halfCloseIdleTimeout: idle}}).bridge(observed, tunnel)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = client.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("bridge failed to stop during cleanup")
+		}
+	})
+	_, err = client.Write([]byte("REQUEST"))
+	require.NoError(t, err)
+	return client, observed, done
+}
+
+// uploadEOFConn models a completed local upload while its net.Pipe write side
+// remains available for replies. Pipe deadlines expose partial writes without
+// relying on OS-specific TCP receive-window update thresholds.
+type uploadEOFConn struct {
+	net.Conn
+	request io.Reader
+}
+
+func (c *uploadEOFConn) Read(p []byte) (int, error) { return c.request.Read(p) }
+
+func TestTCPListen_HalfCloseIdleTimeoutPreservesPartialWrites(t *testing.T) {
+	response := bytes.Repeat([]byte("RESPONSE"), 1024)
+	tcp, cleanup := setupTCPTest(t, &completedReplyServer{response: response})
+	defer cleanup()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tunnel, err := tcp.Forward(ctx, "default", "my-sandbox", 8080)
+	require.NoError(t, err)
+	defer func() { _ = tunnel.Close() }()
+	local, client := net.Pipe()
+	defer func() { _ = client.Close() }()
+	observed := &observedWriteConn{Conn: &uploadEOFConn{Conn: local, request: bytes.NewReader([]byte("REQUEST"))}}
+	done := make(chan struct{})
+	go func() {
+		(&tunnelListener{ctx: ctx, cfg: listenConfig{halfCloseIdleTimeout: 250 * time.Millisecond}}).bridge(observed, tunnel)
+		close(done)
+	}()
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	var body []byte
+	buf := make([]byte, 256)
+	pace := time.NewTicker(20 * time.Millisecond)
+	defer pace.Stop()
+	for {
+		<-pace.C
+		n, err := client.Read(buf)
+		body = append(body, buf[:n]...)
+		if err != nil {
+			require.ErrorIs(t, err, io.EOF)
+			break
+		}
+	}
+	require.Equal(t, len(response), len(body), "a progressing socket write must not be treated as idle (partial timeouts: %d, zero-progress timeouts: %d)", observed.partialTimeouts.Load(), observed.zeroTimeouts.Load())
+	assert.Equal(t, response, body, "retries must send only the unwritten suffix")
+	assert.Positive(t, observed.partialTimeouts.Load(), "must exercise a partial write with a timeout")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("completed reply left the bridge running")
+	}
+}
+
+func TestTCPListen_HalfCloseIdleTimeoutStopsBlockedWrite(t *testing.T) {
+	response := bytes.Repeat([]byte("RESPONSE"), 1024*1024)
+	idle := 200 * time.Millisecond
+	client, _, done := setupReplyDrainBridge(t, response, idle)
+	// Wait for the response to start, then stop reading with upload still open.
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, err := io.ReadFull(client, make([]byte, 1024))
+	require.NoError(t, err)
+	select {
+	case <-done:
+		t.Fatal("idle drain began before local EOF")
+	case <-time.After(2 * idle):
+	}
+	// EOF must install a deadline even on the write already blocked above.
+	require.NoError(t, client.CloseWrite())
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a reader with no write progress kept the tunnel alive")
 	}
 }
 

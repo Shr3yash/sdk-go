@@ -73,7 +73,7 @@ func WithListenServiceID(id string) ListenOption {
 }
 
 // WithHalfCloseIdleTimeout limits reply inactivity after a local client closes
-// its write side. Each successful response write restarts the idle interval.
+// its write side. Partial socket-write progress restarts the idle interval.
 // The default is 30 seconds. Zero disables the limit; negative values are invalid.
 // The limit applies to both TCP forwards and SSH tunnels created by Listen.
 func WithHalfCloseIdleTimeout(timeout time.Duration) ListenOption {

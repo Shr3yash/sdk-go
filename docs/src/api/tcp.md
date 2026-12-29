@@ -61,6 +61,11 @@ closes when no response bytes have been forwarded for 30 seconds. Response
 activity restarts that idle interval; it is not a total response deadline.
 This limit applies to both direct forwarding and `WithSSHTunnel`.
 
+Partial socket writes count as progress. The limit measures bytes accepted by
+the local socket, not reads by the client application. A very slow client can
+consume previously buffered data while socket writes remain stalled; increase
+or disable the limit when that is expected.
+
 Use `WithHalfCloseIdleTimeout(2*time.Minute)` to allow longer pauses, or
 `WithHalfCloseIdleTimeout(0)` to disable the limit for protocols that need an
 unbounded half-close. Negative durations are rejected. Close the forwarding
