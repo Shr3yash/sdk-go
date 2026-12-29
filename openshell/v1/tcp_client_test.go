@@ -1289,23 +1289,26 @@ func TestTCPListen_HungSetupDoesNotBlockOthers(t *testing.T) {
 	requireEOF(t, hung, time.Second)
 }
 
-// delayedReplyServer reads the request, and after a clean upload EOF waits
-// before sending one response. A canceled stream returns that error instead.
+// delayedReplyServer reads the request and, after a clean upload EOF, either
+// sends a delayed response or waits for cancellation.
 type delayedReplyServer struct {
 	pb.UnimplementedOpenShellServer
-	delay    time.Duration
-	response []byte
-	gotData  chan struct{}
-	once     sync.Once
-	done     chan error
+	delay         time.Duration
+	response      []byte
+	waitForCancel bool
+	gotData       chan struct{}
+	uploadEOF     chan struct{}
+	once          sync.Once
+	done          chan error
 }
 
 func newDelayedReplyServer(delay time.Duration, response []byte) *delayedReplyServer {
 	return &delayedReplyServer{
-		delay:    delay,
-		response: response,
-		gotData:  make(chan struct{}),
-		done:     make(chan error, 1),
+		delay:     delay,
+		response:  response,
+		gotData:   make(chan struct{}),
+		uploadEOF: make(chan struct{}),
+		done:      make(chan error, 1),
 	}
 }
 
@@ -1326,6 +1329,11 @@ func (s *delayedReplyServer) forward(stream grpc.BidiStreamingServer[pb.TcpForwa
 	for {
 		frame, err = stream.Recv()
 		if err == io.EOF {
+			close(s.uploadEOF)
+			if s.waitForCancel {
+				<-stream.Context().Done()
+				return status.FromContextError(stream.Context().Err()).Err()
+			}
 			if s.delay > 0 {
 				time.Sleep(s.delay)
 			}
@@ -1369,7 +1377,10 @@ func TestTCPListen_HalfCloseDeliversResponse(t *testing.T) {
 }
 
 func TestTCPListen_FullCloseTearsDown(t *testing.T) {
-	mock := newDelayedReplyServer(0, []byte("RESPONSE"))
+	mock := newDelayedReplyServer(0, nil)
+	// CloseSend and cancellation can arrive in either order. A reset must
+	// cancel the RPC, so upload EOF alone must not let the mock finish.
+	mock.waitForCancel = true
 	client, cleanup := setupTCPTest(t, mock)
 	defer cleanup()
 
@@ -1405,6 +1416,94 @@ func TestTCPListen_FullCloseTearsDown(t *testing.T) {
 		assert.Equal(t, codes.Canceled, st.Code())
 	case <-time.After(2 * time.Second):
 		t.Fatal("full close left the forward stream open")
+	}
+}
+
+func TestTCPForward_CancellationAroundUploadEOF(t *testing.T) {
+	for _, uploadEOFFirst := range []bool{false, true} {
+		name := "cancellation_first"
+		if uploadEOFFirst {
+			name = "upload_eof_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			mock := newDelayedReplyServer(0, nil)
+			mock.waitForCancel = true
+			client, cleanup := setupTCPTest(t, mock)
+			defer cleanup()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn, err := client.Forward(ctx, "default", "my-sandbox", 8080)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			_, err = conn.Write([]byte("REQUEST"))
+			require.NoError(t, err)
+			select {
+			case <-mock.gotData:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server did not receive the request")
+			}
+			if uploadEOFFirst {
+				require.NoError(t, conn.(*tcpForwardConn).CloseWrite())
+				select {
+				case <-mock.uploadEOF:
+				case <-time.After(2 * time.Second):
+					t.Fatal("server did not receive upload EOF")
+				}
+				require.NoError(t, conn.Close())
+			} else {
+				// Do not send EOF until the server has observed cancellation.
+				cancel()
+			}
+			select {
+			case err := <-mock.done:
+				assert.Equal(t, codes.Canceled, status.Code(err))
+			case <-time.After(2 * time.Second):
+				t.Fatal("server did not observe cancellation")
+			}
+		})
+	}
+}
+
+func TestTCPListen_ClientEOFCancellation(t *testing.T) {
+	for _, halfClose := range []bool{false, true} {
+		name := "ordinary_close"
+		if halfClose {
+			name = "half_close"
+		}
+		t.Run(name, func(t *testing.T) {
+			mock := newDelayedReplyServer(0, nil)
+			mock.waitForCancel = true
+			client, cleanup := setupTCPTest(t, mock)
+			defer cleanup()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ln, err := client.Listen(ctx, "default", "my-sandbox", 8080, 0)
+			require.NoError(t, err)
+			defer func() { _ = ln.Close() }()
+			conn, err := net.Dial("tcp", ln.Addr().String())
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			_, err = conn.Write([]byte("REQUEST"))
+			require.NoError(t, err)
+			if halfClose {
+				require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+			} else {
+				require.NoError(t, conn.Close())
+			}
+			select {
+			case <-mock.uploadEOF:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server did not receive upload EOF")
+			}
+			// A silent reply stream must still respond to listener cancellation.
+			cancel()
+			select {
+			case err := <-mock.done:
+				assert.Equal(t, codes.Canceled, status.Code(err))
+			case <-time.After(2 * time.Second):
+				t.Fatal("listener cancellation left the stream open")
+			}
+		})
 	}
 }
 

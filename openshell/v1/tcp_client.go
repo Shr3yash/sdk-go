@@ -218,6 +218,8 @@ func (tl *tunnelListener) serve(local net.Conn) {
 // can still receive the response. Tunnel EOF means the RPC has finished;
 // after delivering the response, close both sides to unblock the local read.
 // An error, or cancellation of the listen context, also closes both sides.
+// TCP cannot distinguish a graceful Close from CloseWrite; after local EOF,
+// a silent reply stream remains open until the listener is closed or canceled.
 func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 	defer func() { _ = local.Close() }()
 	defer func() { _ = tunnel.Close() }()

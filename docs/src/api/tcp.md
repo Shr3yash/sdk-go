@@ -54,6 +54,13 @@ defer conn.Close()
 Do not pass `ForwardListener` to `http.Serve`. Dial its address with the client
 for the protocol exposed by the sandbox service.
 
+A client that closes its write side can continue reading the sandbox's response.
+TCP sends the same EOF for a graceful full close and a write-side half-close,
+so a silent service can keep the reply stream open after either. The listener
+does not impose a reply timeout. Close the forwarding handle or cancel its
+context to release outstanding connections; use a context deadline when the
+forwarding lifetime must be bounded.
+
 TCP forwarding is lower-level than [SSH tunneling](ssh.md). Use TCP forwarding
 when you need direct port access without SSH session overhead.
 
