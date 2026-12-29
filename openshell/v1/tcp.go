@@ -7,7 +7,10 @@ import (
 	"context"
 	"io"
 	"net"
+	"time"
 )
+
+const defaultHalfCloseIdleTimeout = 30 * time.Second
 
 // forwardConfig accumulates options for the Forward method.
 type forwardConfig struct {
@@ -27,9 +30,10 @@ func WithForwardServiceID(id string) ForwardOption {
 
 // listenConfig accumulates options for the Listen method.
 type listenConfig struct {
-	bindAddress  string
-	useSSHTunnel bool
-	serviceID    string
+	bindAddress          string
+	useSSHTunnel         bool
+	serviceID            string
+	halfCloseIdleTimeout time.Duration
 }
 
 // ListenOption configures a local listener opened via [TCPInterface.Listen].
@@ -65,6 +69,16 @@ func WithSSHTunnel() ListenOption {
 func WithListenServiceID(id string) ListenOption {
 	return func(c *listenConfig) {
 		c.serviceID = id
+	}
+}
+
+// WithHalfCloseIdleTimeout limits reply inactivity after a local client closes
+// its write side. Each successful response write restarts the idle interval.
+// The default is 30 seconds. Zero disables the limit; negative values are invalid.
+// The limit applies to both TCP forwards and SSH tunnels created by Listen.
+func WithHalfCloseIdleTimeout(timeout time.Duration) ListenOption {
+	return func(c *listenConfig) {
+		c.halfCloseIdleTimeout = timeout
 	}
 }
 

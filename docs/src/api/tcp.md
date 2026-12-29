@@ -56,10 +56,15 @@ for the protocol exposed by the sandbox service.
 
 A client that closes its write side can continue reading the sandbox's response.
 TCP sends the same EOF for a graceful full close and a write-side half-close,
-so a silent service can keep the reply stream open after either. The listener
-does not impose a reply timeout. Close the forwarding handle or cancel its
-context to release outstanding connections; use a context deadline when the
-forwarding lifetime must be bounded.
+so the listener allows responses after either. After local EOF, each tunnel
+closes when no response bytes have been forwarded for 30 seconds. Response
+activity restarts that idle interval; it is not a total response deadline.
+This limit applies to both direct forwarding and `WithSSHTunnel`.
+
+Use `WithHalfCloseIdleTimeout(2*time.Minute)` to allow longer pauses, or
+`WithHalfCloseIdleTimeout(0)` to disable the limit for protocols that need an
+unbounded half-close. Negative durations are rejected. Close the forwarding
+handle or cancel its context to release all outstanding connections immediately.
 
 TCP forwarding is lower-level than [SSH tunneling](ssh.md). Use TCP forwarding
 when you need direct port access without SSH session overhead.

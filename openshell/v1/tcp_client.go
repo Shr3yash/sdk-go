@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/ai-openshell/sdk-go/openshell/v1/internal/converter"
 	"github.com/ai-openshell/sdk-go/openshell/v1/internal/options"
@@ -96,8 +97,17 @@ func (t *tcpClient) Listen(ctx context.Context, workspace, sandboxName string, r
 		}
 	}
 
-	cfg := listenConfig{bindAddress: "127.0.0.1"}
+	cfg := listenConfig{
+		bindAddress:          "127.0.0.1",
+		halfCloseIdleTimeout: defaultHalfCloseIdleTimeout,
+	}
 	options.Apply(&cfg, opts)
+	if cfg.halfCloseIdleTimeout < 0 {
+		return nil, &StatusError{
+			Code:    ErrorInvalidArgument,
+			Message: "half-close idle timeout must not be negative",
+		}
+	}
 
 	if cfg.useSSHTunnel && t.ssh == nil {
 		return nil, &StatusError{
@@ -217,27 +227,60 @@ func (tl *tunnelListener) serve(local net.Conn) {
 // tunnel. A clean local EOF half-closes the tunnel's write side so the client
 // can still receive the response. Tunnel EOF means the RPC has finished;
 // after delivering the response, close both sides to unblock the local read.
-// An error, or cancellation of the listen context, also closes both sides.
-// TCP cannot distinguish a graceful Close from CloseWrite; after local EOF,
-// a silent reply stream remains open until the listener is closed or canceled.
+// Errors, listener cancellation, and the half-close idle limit close both sides.
 func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
-	defer func() { _ = local.Close() }()
-	defer func() { _ = tunnel.Close() }()
+	closeBoth := sync.OnceFunc(func() {
+		_ = local.Close()
+		_ = tunnel.Close()
+	})
+	defer closeBoth()
 
-	// Listener close cancels tl.ctx. Connections stuck on a half-closed
-	// local read do not observe that cancel, so drop both sides explicitly.
 	done := make(chan struct{})
 	defer close(done)
+	uploadDone := make(chan struct{})
+	reply := &tcpReplyWriter{writer: local}
+	// Local reads and writes do not observe context cancellation. Close both
+	// sides explicitly on cancellation or after an idle half-close drain.
 	go func() {
-		select {
-		case <-tl.ctx.Done():
-			_ = local.Close()
-			_ = tunnel.Close()
-		case <-done:
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		var drainStart time.Time
+		uploadFinished := (<-chan struct{})(uploadDone)
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		for {
+			select {
+			case <-tl.ctx.Done():
+				closeBoth()
+				return
+			case <-done:
+				return
+			case <-uploadFinished:
+				uploadFinished = nil
+				if tl.cfg.halfCloseIdleTimeout > 0 {
+					drainStart = time.Now()
+					timer = time.NewTimer(tl.cfg.halfCloseIdleTimeout)
+					timerCh = timer.C
+				}
+			case <-timerCh:
+				lastActivity := reply.lastActivity()
+				if lastActivity.Before(drainStart) {
+					lastActivity = drainStart
+				}
+				remaining := tl.cfg.halfCloseIdleTimeout - time.Since(lastActivity)
+				if remaining > 0 {
+					timer.Reset(remaining)
+					continue
+				}
+				closeBoth()
+				return
+			}
 		}
 	}()
 
-	uploadDone := make(chan struct{})
 	go func() {
 		defer close(uploadDone)
 		_, err := io.Copy(tunnel, local)
@@ -245,15 +288,41 @@ func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 			err = halfClose(tunnel)
 		}
 		if err != nil {
-			_ = local.Close()
-			_ = tunnel.Close()
+			closeBoth()
 		}
 	}()
 
-	_, _ = io.Copy(local, tunnel)
-	_ = local.Close()
-	_ = tunnel.Close()
+	var dst io.Writer = local
+	if tl.cfg.halfCloseIdleTimeout > 0 {
+		dst = reply
+	}
+	_, _ = io.Copy(dst, tunnel)
+	closeBoth()
 	<-uploadDone
+}
+
+// tcpReplyWriter records reply progress without allocating a timer per write.
+// The bridge's watcher checks this timestamp only when its idle timer fires.
+type tcpReplyWriter struct {
+	writer    io.Writer
+	mu        sync.Mutex
+	lastWrite time.Time
+}
+
+func (w *tcpReplyWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if n > 0 {
+		w.mu.Lock()
+		w.lastWrite = time.Now()
+		w.mu.Unlock()
+	}
+	return n, err
+}
+
+func (w *tcpReplyWriter) lastActivity() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastWrite
 }
 
 // halfClose shuts down the write side and leaves reads open. Writers that

@@ -1293,22 +1293,26 @@ func TestTCPListen_HungSetupDoesNotBlockOthers(t *testing.T) {
 // sends a delayed response or waits for cancellation.
 type delayedReplyServer struct {
 	pb.UnimplementedOpenShellServer
-	delay         time.Duration
-	response      []byte
-	waitForCancel bool
-	gotData       chan struct{}
-	uploadEOF     chan struct{}
-	once          sync.Once
-	done          chan error
+	delay            time.Duration
+	response         []byte
+	responseCount    int
+	responseInterval time.Duration
+	waitForCancel    bool
+	gotData          chan struct{}
+	uploadEOF        chan struct{}
+	once             sync.Once
+	eofOnce          sync.Once
+	done             chan error
 }
 
 func newDelayedReplyServer(delay time.Duration, response []byte) *delayedReplyServer {
 	return &delayedReplyServer{
-		delay:     delay,
-		response:  response,
-		gotData:   make(chan struct{}),
-		uploadEOF: make(chan struct{}),
-		done:      make(chan error, 1),
+		delay:         delay,
+		response:      response,
+		responseCount: 1,
+		gotData:       make(chan struct{}),
+		uploadEOF:     make(chan struct{}),
+		done:          make(chan error, 1),
 	}
 }
 
@@ -1329,7 +1333,7 @@ func (s *delayedReplyServer) forward(stream grpc.BidiStreamingServer[pb.TcpForwa
 	for {
 		frame, err = stream.Recv()
 		if err == io.EOF {
-			close(s.uploadEOF)
+			s.eofOnce.Do(func() { close(s.uploadEOF) })
 			if s.waitForCancel {
 				<-stream.Context().Done()
 				return status.FromContextError(stream.Context().Err()).Err()
@@ -1340,9 +1344,21 @@ func (s *delayedReplyServer) forward(stream grpc.BidiStreamingServer[pb.TcpForwa
 			if len(s.response) == 0 {
 				return nil
 			}
-			return stream.Send(&pb.TcpForwardFrame{
-				Payload: &pb.TcpForwardFrame_Data{Data: s.response},
-			})
+			for i := range s.responseCount {
+				if i > 0 && s.responseInterval > 0 {
+					select {
+					case <-time.After(s.responseInterval):
+					case <-stream.Context().Done():
+						return status.FromContextError(stream.Context().Err()).Err()
+					}
+				}
+				if err := stream.Send(&pb.TcpForwardFrame{
+					Payload: &pb.TcpForwardFrame_Data{Data: s.response},
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		if err != nil {
 			return err
@@ -1358,7 +1374,7 @@ func TestTCPListen_HalfCloseDeliversResponse(t *testing.T) {
 	client, cleanup := setupTCPTest(t, mock)
 	defer cleanup()
 
-	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0)
+	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, WithHalfCloseIdleTimeout(time.Second))
 	require.NoError(t, err)
 	defer func() { _ = ln.Close() }()
 
@@ -1564,6 +1580,179 @@ func TestTCPListen_ServerCompletionTearsDown(t *testing.T) {
 	case <-bridgesDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("server completion left the bridge open")
+	}
+}
+
+func TestTCPListen_HalfCloseIdleTimeoutOptions(t *testing.T) {
+	client, cleanup := setupTCPTest(t, newMockTCPServer())
+	defer cleanup()
+	for _, tt := range []struct {
+		name string
+		opts []ListenOption
+		want time.Duration
+	}{
+		{name: "default", want: 30 * time.Second},
+		{name: "custom", opts: []ListenOption{WithHalfCloseIdleTimeout(time.Minute)}, want: time.Minute},
+		{name: "disabled", opts: []ListenOption{WithHalfCloseIdleTimeout(0)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, tt.opts...)
+			require.NoError(t, err)
+			defer func() { _ = ln.Close() }()
+			assert.Equal(t, tt.want, ln.(*tunnelListener).cfg.halfCloseIdleTimeout)
+		})
+	}
+	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, WithHalfCloseIdleTimeout(-time.Second))
+	require.Error(t, err)
+	assert.True(t, IsInvalidArgument(err))
+	assert.Nil(t, ln)
+}
+
+type idleSSHServer struct {
+	*mockSSHServer
+	forward *delayedReplyServer
+}
+
+func (s *idleSSHServer) ForwardTcp(stream grpc.BidiStreamingServer[pb.TcpForwardFrame, pb.TcpForwardFrame]) error { //nolint:revive // proto-generated method name
+	return s.forward.ForwardTcp(stream)
+}
+
+func TestTCPListen_OrdinaryCloseIdleTimeout(t *testing.T) {
+	for _, useSSH := range []bool{false, true} {
+		name := "tcp"
+		if useSSH {
+			name = "ssh"
+		}
+		t.Run(name, func(t *testing.T) {
+			forward := newDelayedReplyServer(0, nil)
+			forward.waitForCancel = true
+			var server pb.OpenShellServer = forward
+			ssh := newMockSSHServer()
+			if useSSH {
+				server = &idleSSHServer{mockSSHServer: ssh, forward: forward}
+			}
+			client, cleanup := setupTCPTest(t, server)
+			defer cleanup()
+			client.ssh = &sshClient{client: client.client, sandboxes: &stubSandboxResolver{}}
+			opts := []ListenOption{WithHalfCloseIdleTimeout(50 * time.Millisecond)}
+			if useSSH {
+				opts = append(opts, WithSSHTunnel())
+			}
+			ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, opts...)
+			require.NoError(t, err)
+			defer func() { _ = ln.Close() }()
+			// A second connection proves expiration cancels only its tunnel and
+			// leaves the shared forwarding listener available.
+			for i := range 2 {
+				conn, err := net.Dial("tcp", ln.Addr().String())
+				require.NoError(t, err)
+				_, err = conn.Write([]byte("REQUEST"))
+				require.NoError(t, err)
+				require.NoError(t, conn.Close()) // Ordinary FIN, without SetLinger(0).
+				select {
+				case err := <-forward.done:
+					assert.Equal(t, codes.Canceled, status.Code(err))
+				case <-time.After(2 * time.Second):
+					t.Fatal("idle drain did not cancel the individual tunnel")
+				}
+				require.NoError(t, ln.(*tunnelListener).ctx.Err())
+				if useSSH {
+					require.Eventually(t, func() bool {
+						ssh.mu.Lock()
+						defer ssh.mu.Unlock()
+						return ssh.revokeCount == i+1 && !ssh.tokens["tok-my-sandbox"]
+					}, 2*time.Second, 10*time.Millisecond, "idle tunnel must revoke its SSH session")
+				}
+			}
+		})
+	}
+}
+
+func TestTCPListen_HalfCloseIdleTimeoutResetsOnReply(t *testing.T) {
+	mock := newDelayedReplyServer(0, []byte("RESPONSE"))
+	mock.responseCount = 20
+	mock.responseInterval = 50 * time.Millisecond
+	client, cleanup := setupTCPTest(t, mock)
+	defer cleanup()
+	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, WithHalfCloseIdleTimeout(500*time.Millisecond))
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Write([]byte("REQUEST"))
+	require.NoError(t, err)
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	body, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	// The response lasts longer than the idle limit, but every chunk arrives
+	// within it. An absolute drain deadline would truncate this response.
+	assert.Equal(t, bytes.Repeat(mock.response, mock.responseCount), body)
+}
+
+func TestTCPListen_HalfCloseIdleTimeoutDisabled(t *testing.T) {
+	mock := newDelayedReplyServer(0, nil)
+	mock.waitForCancel = true
+	client, cleanup := setupTCPTest(t, mock)
+	defer cleanup()
+	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, WithHalfCloseIdleTimeout(0))
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Write([]byte("REQUEST"))
+	require.NoError(t, err)
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+	select {
+	case <-mock.uploadEOF:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive upload EOF")
+	}
+	select {
+	case err := <-mock.done:
+		t.Fatalf("disabled drain limit canceled the stream: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, ln.Close())
+	select {
+	case err := <-mock.done:
+		assert.Equal(t, codes.Canceled, status.Code(err))
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener close did not cancel the unlimited drain")
+	}
+}
+
+func TestTCPListen_HalfCloseIdleTimeoutStartsAtEOF(t *testing.T) {
+	mock := newDelayedReplyServer(0, nil)
+	mock.waitForCancel = true
+	client, cleanup := setupTCPTest(t, mock)
+	defer cleanup()
+	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0, WithHalfCloseIdleTimeout(50*time.Millisecond))
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = conn.Write([]byte("REQUEST"))
+	require.NoError(t, err)
+	select {
+	case <-mock.gotData:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive the request")
+	}
+	select {
+	case err := <-mock.done:
+		t.Fatalf("drain limit applied before local EOF: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+	select {
+	case err := <-mock.done:
+		assert.Equal(t, codes.Canceled, status.Code(err))
+	case <-time.After(2 * time.Second):
+		t.Fatal("local EOF did not start the idle drain limit")
 	}
 }
 
