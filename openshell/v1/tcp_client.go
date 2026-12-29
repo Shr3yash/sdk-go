@@ -214,10 +214,10 @@ func (tl *tunnelListener) serve(local net.Conn) {
 }
 
 // bridge copies data bidirectionally between the local connection and the
-// tunnel. A clean EOF half-closes the other write side and leaves the
-// opposite direction running, so a client that shuts down its write side
-// still receives the response. An error, or cancellation of the listen
-// context, closes both sides.
+// tunnel. A clean local EOF half-closes the tunnel's write side so the client
+// can still receive the response. Tunnel EOF means the RPC has finished;
+// after delivering the response, close both sides to unblock the local read.
+// An error, or cancellation of the listen context, also closes both sides.
 func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 	defer func() { _ = local.Close() }()
 	defer func() { _ = tunnel.Close() }()
@@ -235,27 +235,23 @@ func (tl *tunnelListener) bridge(local net.Conn, tunnel io.ReadWriteCloser) {
 		}
 	}()
 
-	errCh := make(chan error, 2)
+	uploadDone := make(chan struct{})
 	go func() {
+		defer close(uploadDone)
 		_, err := io.Copy(tunnel, local)
 		if err == nil {
 			err = halfClose(tunnel)
 		}
-		errCh <- err
-	}()
-	go func() {
-		_, err := io.Copy(local, tunnel)
-		if err == nil {
-			err = halfClose(local)
+		if err != nil {
+			_ = local.Close()
+			_ = tunnel.Close()
 		}
-		errCh <- err
 	}()
 
-	if err := <-errCh; err != nil {
-		_ = local.Close()
-		_ = tunnel.Close()
-	}
-	<-errCh
+	_, _ = io.Copy(local, tunnel)
+	_ = local.Close()
+	_ = tunnel.Close()
+	<-uploadDone
 }
 
 // halfClose shuts down the write side and leaves reads open. Writers that

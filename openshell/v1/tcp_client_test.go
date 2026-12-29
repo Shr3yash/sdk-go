@@ -4,6 +4,7 @@
 package v1
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1404,6 +1405,66 @@ func TestTCPListen_FullCloseTearsDown(t *testing.T) {
 		assert.Equal(t, codes.Canceled, st.Code())
 	case <-time.After(2 * time.Second):
 		t.Fatal("full close left the forward stream open")
+	}
+}
+
+// completedReplyServer finishes the RPC after replying, without waiting for
+// the client to close its upload side.
+type completedReplyServer struct {
+	pb.UnimplementedOpenShellServer
+	response []byte
+}
+
+func (s *completedReplyServer) ForwardTcp(stream grpc.BidiStreamingServer[pb.TcpForwardFrame, pb.TcpForwardFrame]) error { //nolint:revive // proto-generated method name
+	frame, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if frame.GetInit() == nil {
+		return status.Errorf(codes.InvalidArgument, "first frame must be init")
+	}
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	return stream.Send(&pb.TcpForwardFrame{
+		Payload: &pb.TcpForwardFrame_Data{Data: s.response},
+	})
+}
+
+func TestTCPListen_ServerCompletionTearsDown(t *testing.T) {
+	response := bytes.Repeat([]byte("RESPONSE"), 16384)
+	client, cleanup := setupTCPTest(t, &completedReplyServer{response: response})
+	defer cleanup()
+
+	ln, err := client.Listen(context.Background(), "default", "my-sandbox", 8080, 0)
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	_, err = conn.Write([]byte("REQUEST"))
+	require.NoError(t, err)
+	// Keep the client's upload side open after reading the entire response.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	body, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, response, body)
+
+	// Stop accepting without canceling the listener context, so cancellation
+	// cannot hide a bridge that still waits for the client's upload EOF.
+	tl := ln.(*tunnelListener)
+	require.NoError(t, tl.inner.Close())
+	bridgesDone := make(chan struct{})
+	go func() {
+		tl.wg.Wait()
+		close(bridgesDone)
+	}()
+	select {
+	case <-bridgesDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server completion left the bridge open")
 	}
 }
 
